@@ -1,220 +1,176 @@
 # NodifyCtx
 
-Local code-graph indexing and exploration for Python, JavaScript, TypeScript, and React repositories.
+[![CI](https://github.com/victor20m/nodify-ctx/actions/workflows/ci.yml/badge.svg)](https://github.com/victor20m/nodify-ctx/actions/workflows/ci.yml)
 
-NodifyCtx parses a local codebase into semantic entities, stores structure in Neo4j, stores embeddings in Qdrant, and exposes a small tool surface that an LLM can use for graph-guided code exploration.
+Graph-guided code search for LLM agents. NodifyCtx parses a local repository with tree-sitter, stores its structure (files, classes, functions and who calls whom) in Neo4j and its embeddings in Qdrant, and gives an LLM four tools to explore it: find code by meaning, walk the call graph in both directions, and read the source once it knows exactly what to read.
 
-## Supported source files
+Use it from the built-in CLI agent, or plug it into Claude Code, Cursor or any other MCP client.
 
-- `.py`
-- `.js`
-- `.jsx`
-- `.ts`
-- `.tsx`
+Supports Python, JavaScript, TypeScript and React (`.py`, `.js`, `.jsx`, `.ts`, `.tsx`).
 
-The parser extracts folders, files, classes, functions, methods, arrow-function assignments, and class field handlers, then resolves `CONTAINS` and `CALLS` relationships across the indexed repository.
+## Quickstart
 
-## Project Layout
-
-Core implementation lives under `src/nodifyctx/`:
-
-- `src/nodifyctx/agent.py` for the CLI entrypoint and runtime orchestration
-- `src/nodifyctx/config.py` for environment loading, CLI parsing, and runtime configuration
-- `src/nodifyctx/execution_engine.py` for the LangGraph agent execution loop
-- `src/nodifyctx/graph_builder.py` for Neo4j and Qdrant ingestion
-- `src/nodifyctx/parser.py` for repository parsing and IR generation
-- `src/nodifyctx/tools.py` for agent-facing retrieval and graph tools
-
-The project also includes `pyproject.toml` for packaging and test configuration. Install the project in editable mode during local development so the `src` package is importable.
-
-## Setup
-
-Install Python dependencies:
+Requires Python 3.12+ and Docker.
 
 ```bash
-pip install -r requirements.txt
-pip install -e .
+git clone https://github.com/victor20m/nodify-ctx.git
+cd nodify-ctx
+cp .env.example .env            # choose your chat/embedding models and keys
+docker compose up -d            # Neo4j + Qdrant
+pip install -e ".[mcp]"
+nodifyctx /path/to/repository --question "Where is axios set up?"
 ```
 
-Start Neo4j:
+The first run indexes the repository, then answers. The defaults in `.env.example` expect [LM Studio](https://lmstudio.ai) on `http://127.0.0.1:1234/v1` for both chat and embeddings; see [Model providers](#model-providers) to use OpenAI, DeepSeek or Claude instead.
+
+## Use it from an MCP client
+
+`nodifyctx-mcp` serves the tools over stdio for one repository. Index the repository first (any `nodifyctx` run does that, or call the `index_repository` tool).
+
+Claude Code:
 
 ```bash
-docker run -d --name neo4j -p 7474:7474 -p 7687:7687 -e NEO4J_AUTH=neo4j/change-me -e NEO4J_dbms_security_auth__minimum__password__length=1 neo4j:5
+claude mcp add nodifyctx -- nodifyctx-mcp /path/to/repository
 ```
 
-Start Qdrant:
+Cursor and other clients that take a JSON config:
+
+```json
+{
+  "mcpServers": {
+    "nodifyctx": {
+      "command": "nodifyctx-mcp",
+      "args": ["/path/to/repository"]
+    }
+  }
+}
+```
+
+If `nodifyctx-mcp` is not on the client's `PATH`, use the full path to the script in your virtualenv. With an editable install the server reads this project's `.env`; otherwise pass the `NODIFYCTX_*` variables through the client's `env` setting.
+
+Tools exposed:
+
+| Tool | What it does |
+|---|---|
+| `semantic_search(query)` | Top matching entities (name, type, file) for a natural-language query |
+| `get_callers(node_name)` | Entities that call the named function or method |
+| `get_dependencies(node_name)` | Entities the named function or method calls |
+| `inspect_code(node_name)` | Source of one entity, or the candidate files if the name is ambiguous |
+| `index_repository(rebuild)` | Parse and (re)index the served repository |
+
+## How it works
+
+```mermaid
+flowchart LR
+  R["Repository<br/>.py .js .jsx .ts .tsx"] -->|tree-sitter| P["Parser<br/>entities + CONTAINS / CALLS"]
+  P --> N[("Neo4j<br/>code graph")]
+  P -->|embeddings| Q[("Qdrant<br/>vectors")]
+  N --> T["Tools<br/>semantic_search · get_callers<br/>get_dependencies · inspect_code"]
+  Q --> T
+  T --> A["LangGraph CLI agent"]
+  T --> M["MCP server<br/>Claude Code, Cursor, ..."]
+```
+
+1. **Parse.** `parser.py` walks the repository and extracts folders, files, classes, functions, methods, arrow-function assignments and class field handlers, then resolves `CONTAINS` and `CALLS` relationships across files.
+2. **Index.** `graph_builder.py` writes entities and relationships to Neo4j and an embedding per entity to Qdrant. Each repository gets its own scope (derived from its path), so indexing repo A never mixes with repo B.
+3. **Explore.** `tools.py` exposes the four tools. The intended flow is `semantic_search` to find candidates, the graph tools to follow calls, and `inspect_code` only once a name is unambiguous, which keeps the code pulled into the model's context small.
+4. **Run.** `execution_engine.py` drives a LangGraph tool-calling loop for the CLI agent (`agent.py`, configured by `config.py`); `mcp_server.py` serves the same tools to MCP clients.
+
+## CLI usage
 
 ```bash
-docker run -d --name qdrant -p 6333:6333 -v qdrant_storage:/qdrant/storage qdrant/qdrant:latest
+nodifyctx /path/to/repository                         # index, then chat interactively
+nodifyctx /path/to/repository --skip-index            # reuse the existing index
+nodifyctx /path/to/repository --rebuild               # clear this repo's index and re-index
+nodifyctx /path/to/repository --question "..."        # one question, then exit
+nodifyctx /path/to/repository --collection-id my_app  # pin a readable scope name
 ```
 
-Create `.env` from `.env.example`, then set the required values:
+`--skip-index` only works if the repository was already indexed with the contents you want to search. `python -m nodifyctx` works the same as `nodifyctx`.
 
-- `NODIFYCTX_CHAT_MODEL`
-- `NODIFYCTX_CHAT_PROVIDER` to select `lmstudio`, `openai-compatible`, `openai`, `deepseek`, or `anthropic`/`claude`
-- `NODIFYCTX_EMBEDDING_MODEL`
-- `NODIFYCTX_CHAT_BASE_URL` and/or `NODIFYCTX_EMBEDDINGS_BASE_URL` (or use the single `NODIFYCTX_MODEL_BASE_URL` convenience variable)
-- `NODIFYCTX_MODEL_API_KEY` (single API key used for the configured provider)
-- `NODIFYCTX_MODEL_TIMEOUT_SECONDS` and `NODIFYCTX_MODEL_MAX_RETRIES` to control remote model latency and retries
-- `NODIFYCTX_FALLBACK_CHAT_MODEL` and optional fallback provider/base URL/key values if you want automatic provider failover
-- `NODIFYCTX_MODEL_TIMEOUT_SECONDS` and `NODIFYCTX_MODEL_MAX_RETRIES` to control remote model latency and retries
-- `NODIFYCTX_FALLBACK_CHAT_MODEL` and optional fallback provider/base URL/key values if you want automatic provider failover
-- `NODIFYCTX_QDRANT_URL` when using a running Qdrant container
-- `NODIFYCTX_MAX_TOOL_ITERATIONS` to control how many tool rounds the agent may use
-- `NODIFYCTX_GRAPH_RECURSION_LIMIT` to control the LangGraph recursion cap
+### Model providers
 
-For public repos, do not commit `.env`. This project now includes `.gitignore` and `.env.example` for that workflow.
-
-## Usage
-
-Index a repository and start the interactive agent:
+Chat goes to the provider you choose; embeddings always use an OpenAI-compatible endpoint (LM Studio, OpenAI or similar).
 
 ```bash
-python -m nodifyctx "/path/to/repository"
-# or use the console script after installation
-nodifyctx "/path/to/repository"
+# OpenAI
+nodifyctx /path/to/repository --chat-provider openai --chat-model gpt-5-mini --model-api-key "$OPENAI_API_KEY"
+
+# DeepSeek
+nodifyctx /path/to/repository --chat-provider deepseek --chat-model deepseek-chat --model-api-key "$DEEPSEEK_API_KEY"
+
+# Claude
+nodifyctx /path/to/repository --chat-provider anthropic --chat-model claude-sonnet-5-5 --model-api-key "$ANTHROPIC_API_KEY"
+
+# One endpoint for chat and embeddings (e.g. a single LM Studio instance)
+nodifyctx /path/to/repository --model-base-url http://127.0.0.1:1234/v1
+
+# Slow or flaky endpoint: longer timeout, more retries, automatic failover
+nodifyctx /path/to/repository --model-timeout-seconds 60 --model-max-retries 4 \
+  --fallback-chat-provider deepseek --fallback-chat-model deepseek-chat
 ```
 
-Skip re-indexing when you want to reuse an existing graph/vector store:
+Models with reliable native tool calling work best (the agent runs at temperature 0).
 
-```bash
-python -m nodifyctx "/path/to/repository" --skip-index
-```
-
-Ask one question on the command line and exit:
-
-```bash
-python -m nodifyctx "/path/to/repository" --skip-index --question "Describe this project."
-```
-
-Use a running Qdrant server explicitly:
-
-```bash
-python -m nodifyctx "/path/to/repository" --qdrant-url http://127.0.0.1:6333
-```
-
-By default, NodifyCtx keeps each local repository in its own scope. The scope ID is derived from the repository path, so indexing repo A won't overwrite or mix with repo B in Neo4j or Qdrant.
-
-Semantic search now also filters by the indexed `repo_id` payload inside Qdrant results. If you have an older vector index created before this payload was stored, rebuild that repository once so searches can keep excluding nodes from other projects.
-
-If you want to pin a custom scope name, pass an optional collection ID:
-
-```bash
-python -m nodifyctx "/path/to/repository" --collection-id mobile_app
-```
-
-Combine `--skip-index`, a running Qdrant service, and an existing index for a fast test:
-
-```bash
-python -m nodifyctx "/path/to/repository" --skip-index --qdrant-url http://127.0.0.1:6333 --question "Which component initializes notifications?"
-```
-
-If your chat and embeddings APIs are behind the same endpoint (e.g., a single LM Studio instance), you can pass the same URL for both with the convenience flag:
-
-```bash
-python -m nodifyctx "/path/to/repository" --skip-index --model-base-url http://127.0.0.1:1234/v1 --question "Where is axios setup?"
-```
-
-Use OpenAI directly:
-
-```bash
-python -m nodifyctx "/path/to/repository" --skip-index --chat-provider openai --chat-model gpt-4.1-mini --model-api-key "$OPENAI_API_KEY" --question "Where is axios setup?"
-```
-
-Use DeepSeek directly:
-
-```bash
-python -m nodifyctx "/path/to/repository" --skip-index --chat-provider deepseek --chat-model deepseek-chat --model-api-key "$DEEPSEEK_API_KEY" --question "Where is axios setup?"
-```
-
-Use Claude directly:
-
-```bash
-python -m nodifyctx "/path/to/repository" --skip-index --chat-provider anthropic --chat-model claude-3-7-sonnet-latest --model-api-key "$ANTHROPIC_API_KEY" --question "Where is axios setup?"
-```
-
-If your model endpoint is remote or occasionally unavailable, increase the wait, add retries, or configure a fallback model:
-
-```bash
-python -m nodifyctx "/path/to/repository" --model-timeout-seconds 60 --model-max-retries 4 --fallback-chat-model deepseek-chat --fallback-chat-provider deepseek
-```
-
-## Testing A Specific Project
-
-Recommended workflow for a target repo such as `~/example-repo` (macOS/Linux) or `C:\path\to\example-repo` (Windows):
-
-1. Index it once.
-
-```bash
-python -m nodifyctx "~/example-repo" --qdrant-url http://127.0.0.1:6333
-# or on macOS/Linux with expanded home
-python -m nodifyctx "$HOME/example-repo" --qdrant-url http://127.0.0.1:6333
-```
-
-2. Reuse the existing graph/vector index for fast follow-up questions.
-
-```bash
-python -m nodifyctx "~/example-repo" --skip-index --qdrant-url http://127.0.0.1:6333 --question "Where is axios setup?"
-```
-
-3. Switch to interactive mode when you want a conversation instead of a one-shot answer.
-
-```bash
-python -m nodifyctx "~/example-repo" --skip-index --qdrant-url http://127.0.0.1:6333
-```
-
-`--skip-index` only works if the project has already been indexed into Neo4j and Qdrant with the same repository contents you want to search.
-
-`--collection-id` is optional, but useful when you want a stable human-chosen scope name instead of the default path-derived one. `--qdrant-collection` remains available as a lower-level escape hatch if you need to force the exact Qdrant collection name.
-
-## Local Tool Integration
-
-The agent-facing tool layer lives in `src/nodifyctx/tools.py`. It exposes four functions:
-
-- `semantic_search(query)` for vector retrieval over indexed entities
-- `get_callers(node_name)` for inbound graph traversal
-- `get_dependencies(node_name)` for outbound graph traversal
-- `inspect_code(node_name)` for raw code lookup after disambiguation
-
-These are already wrapped into LangChain tools by `build_langchain_tools()` and bound in `src/nodifyctx/agent.py`.
-
-If you want to integrate NodifyCtx into another local agent runtime, the practical pattern is:
-
-1. Index the repository with `KnowledgeGraphBuilder`.
-2. Import the functions from `nodifyctx.tools` into your agent runtime.
-3. Force your agent to start with `semantic_search` before calling `inspect_code`.
-4. Use `NODIFYCTX_QDRANT_URL` when your agent may create multiple concurrent Qdrant clients.
-
-Minimal Python example:
+### Use the tools from Python
 
 ```python
-from dotenv import load_dotenv
-
-from nodifyctx.tools import semantic_search, get_dependencies, inspect_code
-
-load_dotenv()
+from nodifyctx.tools import get_dependencies, inspect_code, semantic_search
 
 hits = semantic_search("axios setup in app startup")
 deps = get_dependencies(hits[0]["name"])
 code = inspect_code(hits[0]["name"])
 ```
 
-## Current Validation
+The tools read their scope from `NODIFYCTX_REPOSITORY_PATH` (and `NODIFYCTX_COLLECTION_ID` if you pinned one). Set `NODIFYCTX_QDRANT_URL` when several processes may open Qdrant at once; the embedded local store allows only one.
 
-This project was validated against a local test repository such as `~/example-repo` (macOS/Linux) or `C:\path\to\example-repo` (Windows) with the current parser changes.
+## Configuration
 
-- Parsed 453 entities and 337 relationships from `.ts` and `.tsx` files.
-- Indexed successfully into Neo4j and Qdrant.
-- Returned relevant semantic hits for React and TypeScript questions.
+Settings come from `.env` (see `.env.example`) or the matching CLI flags.
+
+| Variable | Purpose |
+|---|---|
+| `NODIFYCTX_CHAT_PROVIDER` | `lmstudio`, `openai-compatible`, `openai`, `deepseek`, or `anthropic` / `claude` |
+| `NODIFYCTX_CHAT_MODEL` | Chat model for the CLI agent |
+| `NODIFYCTX_EMBEDDING_MODEL` | Embedding model |
+| `NODIFYCTX_CHAT_BASE_URL`, `NODIFYCTX_EMBEDDINGS_BASE_URL` | Endpoints; `NODIFYCTX_MODEL_BASE_URL` sets both |
+| `NODIFYCTX_MODEL_API_KEY` | API key for the configured provider |
+| `NODIFYCTX_MODEL_TIMEOUT_SECONDS`, `NODIFYCTX_MODEL_MAX_RETRIES` | Request timeout and retries |
+| `NODIFYCTX_FALLBACK_CHAT_MODEL` (+ `_PROVIDER`, `_BASE_URL`, `NODIFYCTX_FALLBACK_MODEL_API_KEY`) | Automatic failover model |
+| `NODIFYCTX_NEO4J_URI`, `NODIFYCTX_NEO4J_USERNAME`, `NODIFYCTX_NEO4J_PASSWORD` | Neo4j connection (the compose file reads the same password) |
+| `NODIFYCTX_QDRANT_URL` | Qdrant server; without it, an embedded store at `NODIFYCTX_QDRANT_PATH` is used |
+| `NODIFYCTX_COLLECTION_ID` | Pin a scope name instead of the path-derived one |
+| `NODIFYCTX_MAX_TOOL_ITERATIONS` | Tool rounds the CLI agent may use |
+| `NODIFYCTX_GRAPH_RECURSION_LIMIT` | LangGraph recursion cap (`0`, `none` or `unlimited` for effectively no cap) |
+| `NODIFYCTX_SEMANTIC_CACHE_TTL_SECONDS` | In-process cache for `semantic_search` (default 30, `0` disables) |
+
+Legacy `REPOCONTEXT_*` variables are still accepted.
+
+## Status and roadmap
+
+- Validated on a TypeScript/React repository: 453 entities and 337 relationships indexed, with relevant hits for React and TypeScript questions.
+- Next: a retrieval benchmark comparing graph-guided retrieval with vector-only search and a grep baseline (hit@k, tool calls, tokens, latency).
+- Graph tools address entities by name. When names collide, `inspect_code` returns the candidate files instead of guessing.
+
+## Development
+
+```bash
+pip install -e ".[dev,mcp]"
+ruff check .
+pytest
+```
+
+CI runs both on Python 3.12 and 3.13.
 
 ## Troubleshooting
 
-- If the agent stops after printing raw `<tool_call>` text, that is a tool-calling compatibility issue between the model output and the runtime. The current runtime now includes a fallback parser for that output pattern, but models with stronger native tool calling still behave better.
-- If the agent times out while calling OpenAI, DeepSeek, Claude, or LM Studio, the runtime now surfaces a short model-service error instead of a Python stack trace. Increase `NODIFYCTX_MODEL_TIMEOUT_SECONDS`, raise `NODIFYCTX_MODEL_MAX_RETRIES`, or configure `NODIFYCTX_FALLBACK_CHAT_MODEL` to fail over automatically.
-- For best results, prefer a model served through LM Studio that handles OpenAI-style tool calling reliably and keep `temperature=0`.
-- If you hit `GraphRecursionError`, raise `NODIFYCTX_GRAPH_RECURSION_LIMIT` in `.env`. Example: `NODIFYCTX_GRAPH_RECURSION_LIMIT=200`.
-- If you want to remove the practical recursion cap, set `NODIFYCTX_GRAPH_RECURSION_LIMIT=0`, `none`, or `unlimited`. The runtime maps that to a very large limit because LangGraph still expects an integer.
-- If the agent exhausts its tool budget on broad review prompts, raise `NODIFYCTX_MAX_TOOL_ITERATIONS` or ask a narrower question.
-- Semantic search responses are cached in-process for 30 seconds by default. Set `NODIFYCTX_SEMANTIC_CACHE_TTL_SECONDS=0` to disable that cache during debugging.
+- **`Cannot reach Neo4j`**: start the stores with `docker compose up -d` and check `NODIFYCTX_NEO4J_URI`.
+- **Agent prints raw `<tool_call>` text and stops**: the model's tool-calling format isn't fully compatible. A fallback parser handles the common case, but models with native tool calling behave better.
+- **Timeouts**: raise `NODIFYCTX_MODEL_TIMEOUT_SECONDS` or `NODIFYCTX_MODEL_MAX_RETRIES`, or configure a fallback model.
+- **`GraphRecursionError`**: raise `NODIFYCTX_GRAPH_RECURSION_LIMIT` (e.g. `200`).
+- **Agent runs out of tool calls on broad questions**: raise `NODIFYCTX_MAX_TOOL_ITERATIONS` or ask something narrower.
+- **Search returns nodes from another project**: the index predates per-repository filtering; re-index that repository once with `--rebuild`.
 
-During migration, the runtime still accepts legacy `REPOCONTEXT_*` environment variables, but new examples and defaults use `NODIFYCTX_*`.
+## License
+
+[MIT](LICENSE)
