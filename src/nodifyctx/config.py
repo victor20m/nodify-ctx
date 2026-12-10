@@ -1,23 +1,18 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import argparse
 import os
+import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import find_dotenv, load_dotenv
 
-
 _env_path = find_dotenv()
 if _env_path:
     load_dotenv(_env_path)
-else:
-    load_dotenv()
-
-try:
-    print(f"Loaded .env from: {_env_path}")
-except Exception:
-    pass
+    # stderr, not stdout: the MCP server speaks JSON-RPC over stdout.
+    print(f"Loaded .env from: {_env_path}", file=sys.stderr)
 
 
 def _env(name: str, default: str | None = None, *, legacy_name: str | None = None) -> str | None:
