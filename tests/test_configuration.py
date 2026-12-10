@@ -6,7 +6,12 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from nodifyctx.agent import AgentRuntimeConfig, configure_environment
-from nodifyctx.graph_builder import DEFAULT_QDRANT_COLLECTION_PREFIX, GraphStoreConfig, build_qdrant_collection_name, sanitize_collection_id
+from nodifyctx.graph_builder import (
+    DEFAULT_QDRANT_COLLECTION_PREFIX,
+    GraphStoreConfig,
+    build_qdrant_collection_name,
+    sanitize_collection_id,
+)
 
 
 def test_graph_store_config_uses_nodifyctx_defaults(tmp_path: Path, monkeypatch) -> None:

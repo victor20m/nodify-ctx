@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import hashlib
 import os
-from pathlib import Path
 import re
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from neo4j import GraphDatabase
@@ -13,7 +13,6 @@ from qdrant_client import QdrantClient
 from qdrant_client.http.models import Distance, PointStruct, VectorParams
 
 from .parser import CodeParser
-
 
 DEFAULT_QDRANT_COLLECTION_PREFIX = "nodify_ctx_nodes"
 _COLLECTION_SEGMENT_PATTERN = re.compile(r"[^a-z0-9]+")

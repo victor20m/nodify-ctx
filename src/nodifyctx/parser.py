@@ -10,7 +10,6 @@ import tree_sitter_python as tspython
 import tree_sitter_typescript as tstypescript
 from tree_sitter import Language, Node, Parser, Query, QueryCursor
 
-
 PYTHON_LANGUAGE = Language(tspython.language())
 JAVASCRIPT_LANGUAGE = Language(tsjavascript.language())
 TYPESCRIPT_LANGUAGE = Language(tstypescript.language_typescript())

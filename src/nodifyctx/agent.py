@@ -20,7 +20,11 @@ from .config import (
     parse_args,
 )
 from .execution_engine import AgentState, ChatBackend, ModelServiceError, NodifyCtxAgent
-from .graph_builder import EmbeddingsServiceError, GraphStoreConfig, KnowledgeGraphBuilder
+from .graph_builder import (
+    EmbeddingsServiceError,
+    GraphStoreConfig,
+    KnowledgeGraphBuilder,
+)
 from .tools import close_runtime, semantic_search
 
 
