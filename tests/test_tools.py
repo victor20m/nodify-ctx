@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import pytest
+from qdrant_client.http.models import FieldCondition, Filter, MatchValue
 
 from nodifyctx import tools
 
@@ -85,8 +86,8 @@ def test_semantic_search_requires_existing_collection(monkeypatch):
 def test_semantic_search_returns_payload_projection(monkeypatch):
     builder = FakeBuilder(
         points=[
-            SimpleNamespace(payload={"name": "Greeter", "type": "class", "file_path": "pkg/service.py"}),
-            SimpleNamespace(payload={"name": "helper", "type": "function", "file_path": "pkg/service.py"}),
+            SimpleNamespace(payload={"name": "Greeter", "type": "class", "file_path": "pkg/service.py", "repo_id": "scope-a"}),
+            SimpleNamespace(payload={"name": "helper", "type": "function", "file_path": "pkg/service.py", "repo_id": "scope-a"}),
         ]
     )
     monkeypatch.setattr(tools, "get_builder", lambda: builder)
@@ -98,6 +99,39 @@ def test_semantic_search_returns_payload_projection(monkeypatch):
         {"name": "helper", "type": "function", "file": "pkg/service.py"},
     ]
     assert builder.embedded == ["greeter"]
+    assert builder.qdrant.queries[-1] == (
+        "query_points",
+        {
+            "collection_name": "collection-a",
+            "query": [0.1, 0.2],
+            "limit": 3,
+            "with_payload": True,
+            "query_filter": Filter(
+                must=[
+                    FieldCondition(
+                        key="repo_id",
+                        match=MatchValue(value="scope-a"),
+                    )
+                ]
+            ),
+        },
+    )
+
+
+def test_semantic_search_uses_ttl_cache(monkeypatch):
+    builder = FakeBuilder(
+        points=[SimpleNamespace(payload={"name": "Greeter", "type": "class", "file_path": "pkg/service.py", "repo_id": "scope-a"})]
+    )
+    monkeypatch.setattr(tools, "get_builder", lambda: builder)
+    monkeypatch.setattr(tools, "_semantic_cache_ttl_seconds", lambda: 30.0)
+    tools.close_runtime()
+
+    first = tools.semantic_search("greeter")
+    second = tools.semantic_search("greeter")
+
+    assert first == second
+    assert builder.embedded == ["greeter"]
+    assert [query for query, _ in builder.qdrant.queries].count("query_points") == 1
 
 
 @pytest.mark.parametrize(("function", "records"), [
@@ -171,3 +205,32 @@ def test_close_runtime_closes_cached_builder(monkeypatch):
     assert builder is created[0]
     assert created[0].closed is True
     assert tools.get_builder.cache_info().currsize == 0
+
+
+def test_get_builder_replaces_runtime_when_signature_changes(monkeypatch):
+    created = []
+
+    class ScopedBuilder(FakeBuilder):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(
+                repository_path="repo-a" if not created else "repo-b",
+                collection_id="scope-a" if not created else "scope-b",
+                neo4j_uri="bolt://db",
+                neo4j_username="neo4j",
+                qdrant_url=None,
+                qdrant_path=".nodifyctx/qdrant",
+                qdrant_collection="collection-a" if not created else "collection-b",
+            )
+            created.append(self)
+
+    tools.close_runtime()
+    monkeypatch.setattr(tools, "KnowledgeGraphBuilder", ScopedBuilder)
+
+    first = tools.get_builder()
+    tools._runtime_signature = ("stale",)
+    second = tools.get_builder()
+
+    assert first is created[0]
+    assert second is created[1]
+    assert first.closed is True

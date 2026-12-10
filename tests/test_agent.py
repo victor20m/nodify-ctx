@@ -174,7 +174,7 @@ def test_build_index_if_requested_respects_skip_and_indexes(monkeypatch, capsys,
 
 def test_semantic_seed_adds_system_message(monkeypatch):
     instance = _agent_instance()
-    monkeypatch.setattr(agent_mod, "semantic_search", lambda query: [{"name": "node", "type": "file", "file": "a.py"}])
+    instance.semantic_search = lambda query: [{"name": "node", "type": "file", "file": "a.py"}]
     instance._print_step = lambda name, payload: None
 
     result = instance._semantic_seed(
@@ -183,6 +183,35 @@ def test_semantic_seed_adds_system_message(monkeypatch):
 
     assert result["search_results"] == [{"name": "node", "type": "file", "file": "a.py"}]
     assert "Initial semantic_search results are below" in result["messages"][-1].content
+
+
+def test_agent_supports_dependency_injection_for_full_workflow(monkeypatch):
+    config = agent_mod.AgentRuntimeConfig(chat_model="demo-model")
+
+    responses = iter([
+        AIMessage(content="", tool_calls=[{"name": "get_dependencies", "args": {"node_name": "entry"}, "id": "1", "type": "tool_call"}]),
+        AIMessage(content="Final answer"),
+    ])
+
+    agent = agent_mod.NodifyCtxAgent(
+        config,
+        semantic_search_fn=lambda query: [{"name": "entry", "type": "function", "file": "app.py"}],
+        tool_functions={"get_dependencies": lambda node_name: ["dep"]},
+        tools=[],
+        model_backends=[
+            agent_mod.ChatBackend(
+                label="primary:demo-model",
+                provider="openai-compatible",
+                model_name="demo-model",
+                base_url="http://local",
+                model=SimpleNamespace(invoke=lambda messages: next(responses)),
+                tool_model=SimpleNamespace(invoke=lambda messages: next(responses)),
+            )
+        ],
+    )
+    agent._print_step = lambda name, payload: None
+
+    assert agent.run("find entry") == "Final answer"
 
 
 def test_reason_uses_tool_model_or_budget_finalize():

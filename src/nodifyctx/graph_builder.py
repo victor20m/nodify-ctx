@@ -104,6 +104,9 @@ class GraphStoreConfig:
             legacy_name="REPOCONTEXT_MODEL_TIMEOUT_SECONDS",
         )
     )
+    neo4j_max_connection_pool_size: int = field(
+        default_factory=lambda: int(_env("NODIFYCTX_NEO4J_MAX_CONNECTION_POOL_SIZE", "50", legacy_name="REPOCONTEXT_NEO4J_MAX_CONNECTION_POOL_SIZE") or "50")
+    )
 
     def __post_init__(self) -> None:
         self.repository_path = str(Path(self.repository_path).resolve())
@@ -121,16 +124,27 @@ class GraphStoreConfig:
 class KnowledgeGraphBuilder:
     """Ingest parsed code entities into Neo4j and Qdrant with LM Studio embeddings."""
 
-    def __init__(self, config: GraphStoreConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: GraphStoreConfig | None = None,
+        *,
+        qdrant_client: QdrantClient | None = None,
+        neo4j_driver: Any | None = None,
+        embedding_client: OpenAI | None = None,
+    ) -> None:
         self.config = config or GraphStoreConfig()
         self._prepare_qdrant_path()
-        self.qdrant = self._build_qdrant_client()
-        self.neo4j = GraphDatabase.driver(
+        self._owns_qdrant = qdrant_client is None
+        self._owns_neo4j = neo4j_driver is None
+        self._owns_embedding_client = embedding_client is None
+        self.qdrant = qdrant_client or self._build_qdrant_client()
+        self.neo4j = neo4j_driver or GraphDatabase.driver(
             self.config.neo4j_uri,
             auth=(self.config.neo4j_username, self.config.neo4j_password),
+            max_connection_pool_size=self.config.neo4j_max_connection_pool_size,
         )
         self.neo4j.verify_connectivity()
-        self.embedding_client = OpenAI(
+        self.embedding_client = embedding_client or OpenAI(
             base_url=self.config.embeddings_base_url,
             api_key=self.config.model_api_key,
             timeout=self.config.model_timeout_seconds,
@@ -168,6 +182,7 @@ class KnowledgeGraphBuilder:
                         payload={
                             "node_id": entity["id"],
                             "name": entity["name"],
+                            "repo_id": self.config.collection_id,
                             "type": entity["type"],
                             "file_path": entity["file_path"],
                             "qualified_name": entity["qualified_name"],
@@ -222,8 +237,10 @@ class KnowledgeGraphBuilder:
         return f"{entity_type} {qualified_name} in {file_path}"
 
     def close(self) -> None:
-        self.qdrant.close()
-        self.neo4j.close()
+        if getattr(self, "_owns_qdrant", True):
+            self.qdrant.close()
+        if getattr(self, "_owns_neo4j", True):
+            self.neo4j.close()
 
     def __enter__(self) -> "KnowledgeGraphBuilder":
         return self

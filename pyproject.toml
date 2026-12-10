@@ -26,6 +26,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+  "hypothesis>=6.130.0,<7.0.0",
   "pytest>=8.3.5,<9.0.0",
   "pytest-cov>=6.0.0,<7.0.0",
 ]

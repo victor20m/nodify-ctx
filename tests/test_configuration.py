@@ -2,8 +2,11 @@ import argparse
 import os
 from pathlib import Path
 
+from hypothesis import given
+from hypothesis import strategies as st
+
 from nodifyctx.agent import AgentRuntimeConfig, configure_environment
-from nodifyctx.graph_builder import DEFAULT_QDRANT_COLLECTION_PREFIX, GraphStoreConfig, build_qdrant_collection_name
+from nodifyctx.graph_builder import DEFAULT_QDRANT_COLLECTION_PREFIX, GraphStoreConfig, build_qdrant_collection_name, sanitize_collection_id
 
 
 def test_graph_store_config_uses_nodifyctx_defaults(tmp_path: Path, monkeypatch) -> None:
@@ -107,3 +110,11 @@ def test_configure_environment_sets_new_and_legacy_names(tmp_path: Path, monkeyp
     assert os.environ["REPOCONTEXT_MODEL_TIMEOUT_SECONDS"] == "7.0"
     assert os.environ["REPOCONTEXT_MODEL_MAX_RETRIES"] == "4"
     assert os.environ["REPOCONTEXT_QDRANT_COLLECTION"] == "nodify_ctx_nodes__scope-a"
+
+
+@given(st.text(alphabet=st.characters(min_codepoint=48, max_codepoint=122).filter(str.isalnum), min_size=1, max_size=40))
+def test_sanitize_collection_id_preserves_alphanumeric_content(value: str) -> None:
+    normalized = sanitize_collection_id(value)
+
+    assert normalized
+    assert normalized.replace("_", "").isalnum()

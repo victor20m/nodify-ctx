@@ -1,16 +1,85 @@
 from __future__ import annotations
 
-from functools import lru_cache
+from dataclasses import dataclass
+from threading import RLock
+from time import monotonic
 from typing import Any
 
 from langchain_core.tools import StructuredTool
+from qdrant_client.http.models import FieldCondition, Filter, MatchValue
 
+from .config import _env
 from .graph_builder import KnowledgeGraphBuilder
 
 
-@lru_cache(maxsize=1)
+@dataclass(slots=True)
+class _SemanticCacheEntry:
+    expires_at: float
+    results: list[dict[str, str]]
+
+
+_runtime_lock = RLock()
+_runtime_builder: KnowledgeGraphBuilder | None = None
+_runtime_signature: tuple[str, ...] | None = None
+_semantic_cache: dict[tuple[str, str], _SemanticCacheEntry] = {}
+
+
+def _builder_signature(builder: KnowledgeGraphBuilder) -> tuple[str, ...]:
+    config = builder.config
+    return (
+        str(getattr(config, "repository_path", "")),
+        str(getattr(config, "collection_id", "")),
+        str(getattr(config, "neo4j_uri", "")),
+        str(getattr(config, "neo4j_username", "")),
+        str(getattr(config, "qdrant_url", "") or ""),
+        str(getattr(config, "qdrant_path", "")),
+        str(getattr(config, "qdrant_collection", "")),
+    )
+
+
+def _semantic_cache_ttl_seconds() -> float:
+    raw_value = _env("NODIFYCTX_SEMANTIC_CACHE_TTL_SECONDS", "30", legacy_name="REPOCONTEXT_SEMANTIC_CACHE_TTL_SECONDS")
+    if raw_value is None or not raw_value.strip():
+        return 30.0
+    value = float(raw_value)
+    if value < 0:
+        raise ValueError("NODIFYCTX_SEMANTIC_CACHE_TTL_SECONDS must be zero or greater.")
+    return value
+
+
 def get_builder() -> KnowledgeGraphBuilder:
-    return KnowledgeGraphBuilder()
+    global _runtime_builder, _runtime_signature
+
+    with _runtime_lock:
+        if _runtime_builder is not None:
+            current_signature = _builder_signature(_runtime_builder)
+            if current_signature == _runtime_signature:
+                return _runtime_builder
+
+            _runtime_builder.close()
+            _runtime_builder = None
+            _runtime_signature = None
+            _semantic_cache.clear()
+
+        builder = KnowledgeGraphBuilder()
+        _runtime_builder = builder
+        _runtime_signature = _builder_signature(builder)
+        return builder
+
+
+def _cache_clear() -> None:
+    close_runtime()
+
+
+def _cache_info() -> Any:
+    class _CacheInfo:
+        currsize = 0 if _runtime_builder is None else 1
+
+    return _CacheInfo()
+
+
+get_builder.cache_clear = _cache_clear
+get_builder.cache_info = _cache_info
 
 
 def semantic_search(query: str) -> list[dict[str, str]]:
@@ -25,15 +94,31 @@ def semantic_search(query: str) -> list[dict[str, str]]:
             "Index a repository before using semantic_search."
         )
 
-    embedding = builder.embed_text(query.strip())
+    normalized_query = query.strip()
+    cache_ttl_seconds = _semantic_cache_ttl_seconds()
+    cache_key = (builder.config.collection_id, normalized_query)
+    now = monotonic()
+    cached_entry = _semantic_cache.get(cache_key)
+    if cached_entry is not None and cached_entry.expires_at >= now:
+        return list(cached_entry.results)
+
+    embedding = builder.embed_text(normalized_query)
     response = builder.qdrant.query_points(
         collection_name=builder.config.qdrant_collection,
         query=embedding,
         limit=3,
         with_payload=True,
+        query_filter=Filter(
+            must=[
+                FieldCondition(
+                    key="repo_id",
+                    match=MatchValue(value=builder.config.collection_id),
+                )
+            ]
+        ),
     )
     hits = response.points
-    return [
+    results = [
         {
             "name": hit.payload["name"],
             "type": hit.payload["type"],
@@ -41,6 +126,9 @@ def semantic_search(query: str) -> list[dict[str, str]]:
         }
         for hit in hits
     ]
+    if cache_ttl_seconds > 0:
+        _semantic_cache[cache_key] = _SemanticCacheEntry(expires_at=now + cache_ttl_seconds, results=list(results))
+    return results
 
 
 def get_callers(node_name: str) -> list[str]:
@@ -140,7 +228,12 @@ def build_langchain_tools() -> list[StructuredTool]:
 
 
 def close_runtime() -> None:
-    if get_builder.cache_info().currsize == 0:
-        return
-    get_builder().close()
-    get_builder.cache_clear()
+    global _runtime_builder, _runtime_signature
+
+    with _runtime_lock:
+        _semantic_cache.clear()
+        if _runtime_builder is None:
+            return
+        _runtime_builder.close()
+        _runtime_builder = None
+        _runtime_signature = None

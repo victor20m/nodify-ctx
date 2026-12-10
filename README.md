@@ -18,7 +18,9 @@ The parser extracts folders, files, classes, functions, methods, arrow-function 
 
 Core implementation lives under `src/nodifyctx/`:
 
-- `src/nodifyctx/agent.py` for the CLI agent runtime
+- `src/nodifyctx/agent.py` for the CLI entrypoint and runtime orchestration
+- `src/nodifyctx/config.py` for environment loading, CLI parsing, and runtime configuration
+- `src/nodifyctx/execution_engine.py` for the LangGraph agent execution loop
 - `src/nodifyctx/graph_builder.py` for Neo4j and Qdrant ingestion
 - `src/nodifyctx/parser.py` for repository parsing and IR generation
 - `src/nodifyctx/tools.py` for agent-facing retrieval and graph tools
@@ -92,6 +94,8 @@ python -m nodifyctx "/path/to/repository" --qdrant-url http://127.0.0.1:6333
 ```
 
 By default, NodifyCtx keeps each local repository in its own scope. The scope ID is derived from the repository path, so indexing repo A won't overwrite or mix with repo B in Neo4j or Qdrant.
+
+Semantic search now also filters by the indexed `repo_id` payload inside Qdrant results. If you have an older vector index created before this payload was stored, rebuild that repository once so searches can keep excluding nodes from other projects.
 
 If you want to pin a custom scope name, pass an optional collection ID:
 
@@ -211,5 +215,6 @@ This project was validated against a local test repository such as `~/example-re
 - If you hit `GraphRecursionError`, raise `NODIFYCTX_GRAPH_RECURSION_LIMIT` in `.env`. Example: `NODIFYCTX_GRAPH_RECURSION_LIMIT=200`.
 - If you want to remove the practical recursion cap, set `NODIFYCTX_GRAPH_RECURSION_LIMIT=0`, `none`, or `unlimited`. The runtime maps that to a very large limit because LangGraph still expects an integer.
 - If the agent exhausts its tool budget on broad review prompts, raise `NODIFYCTX_MAX_TOOL_ITERATIONS` or ask a narrower question.
+- Semantic search responses are cached in-process for 30 seconds by default. Set `NODIFYCTX_SEMANTIC_CACHE_TTL_SECONDS=0` to disable that cache during debugging.
 
 During migration, the runtime still accepts legacy `REPOCONTEXT_*` environment variables, but new examples and defaults use `NODIFYCTX_*`.

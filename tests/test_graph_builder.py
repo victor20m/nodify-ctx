@@ -25,9 +25,13 @@ class RecordingNeo4j:
     def __init__(self):
         self.session_instance = RecordingSession()
         self.closed = False
+        self.verified = False
 
     def session(self):
         return self.session_instance
+
+    def verify_connectivity(self):
+        self.verified = True
 
     def close(self):
         self.closed = True
@@ -188,6 +192,7 @@ def test_ingest_indexes_entities_and_relationships(monkeypatch):
     }
     assert len(builder.qdrant.upserts) == 1
     assert len(builder.qdrant.upserts[0]["points"]) == 2
+    assert builder.qdrant.upserts[0]["points"][0].payload["repo_id"] == "scope-a"
 
 
 def test_ingest_uses_metadata_fallback_for_empty_raw_code():
@@ -257,6 +262,29 @@ def test_close_and_context_manager_close_clients():
     gb.KnowledgeGraphBuilder.close(builder)
     assert builder.qdrant.closed is True
     assert builder.neo4j.closed is True
+
+
+def test_constructor_accepts_injected_clients(monkeypatch):
+    qdrant = RecordingQdrant()
+    neo4j = RecordingNeo4j()
+    embeddings = SimpleNamespace()
+    monkeypatch.setattr(gb.KnowledgeGraphBuilder, "_ensure_graph_schema", lambda self: None)
+
+    builder = gb.KnowledgeGraphBuilder(
+        gb.GraphStoreConfig(repository_path=".", collection_id="scope-a", qdrant_collection="collection-a"),
+        qdrant_client=qdrant,
+        neo4j_driver=neo4j,
+        embedding_client=embeddings,
+    )
+
+    assert builder.qdrant is qdrant
+    assert builder.neo4j is neo4j
+    assert builder.embedding_client is embeddings
+    assert neo4j.verified is True
+
+    builder.close()
+    assert qdrant.closed is False
+    assert neo4j.closed is False
 
 
 def test_neo4j_label_rejects_unknown_entity_type():
