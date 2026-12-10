@@ -32,7 +32,7 @@ dev = [
   "ruff>=0.8,<1.0",
 ]
 mcp = [
-  "mcp>=1.2,<2.0",
+  "mcp>=1.9,<2.0",
 ]
 
 [project.scripts]
